@@ -42,14 +42,12 @@ def run_tesseract_ocr(image: Image.Image) -> str:
     try:
         return pytesseract.image_to_string(processed, lang="ind+eng", config=config)
     except pytesseract.TesseractError:
-        # Fallback jika paket bahasa Indonesia tidak terpasang di komputer lokal
         return pytesseract.image_to_string(processed, lang="eng", config=config)
 
 
 def clean_price(raw_str: str) -> float:
     """Ubah string harga Rupiah (mis. '45.000', '45,000.00', 'Rp 15.000') menjadi float."""
     s = raw_str.strip()
-    # Hapus sen di akhir seperti ,00 atau .00
     s = re.sub(r"[.,]00$", "", s)
     digits = re.sub(r"\D", "", s)
     return float(digits) if digits else 0.0
@@ -65,7 +63,6 @@ def parse_receipt_text(raw_text: str) -> Dict[str, Any]:
     service = 0.0
     discount = 0.0
 
-    # Pola harga di akhir baris: mendukung pemisah ribuan (45.000 / 45,000) atau minimal 4 digit (15000)
     price_end_pattern = re.compile(
         r"(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?|\d{4,7})\s*$",
         re.IGNORECASE,
@@ -79,9 +76,10 @@ def parse_receipt_text(raw_text: str) -> Dict[str, Any]:
         "bca", "mandiri", "bni", "bri", "terima kasih", "thank you",
     )
 
-    # Tebak nama toko dari baris pertama yang mengandung huruf
     for line in lines[:5]:
-        if re.search(r"[A-Za-z]{3,}", line) and not any(k in line.lower() for k in ("struk", "nota", "receipt", "welcome", "jl.", "telp")):
+        if re.search(r"[A-Za-z]{3,}", line) and not any(
+            k in line.lower() for k in ("struk", "nota", "receipt", "welcome", "jl.", "telp")
+        ):
             store_name = re.sub(r"[^A-Za-z0-9\s&'.-]", "", line).strip()
             break
 
@@ -121,14 +119,11 @@ def parse_receipt_text(raw_text: str) -> Dict[str, Any]:
         unit_price = amount
         name = left_part
 
-        # Pola A: "Es Kopi Susu 3 x 22.000" atau "Es Kopi Susu 3 @ 22.000"
         m_inline = re.match(
             r"^(.+?)\s+(\d{1,2})\s*[@xX*]\s*(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d{4,7})$",
             left_part,
         )
-        # Pola B: "3x Es Kopi Susu" atau "3 Es Kopi Susu" di awal baris
         m_lead = re.match(r"^(\d{1,2})\s*[xX*]?\s+([A-Za-z].+)$", left_part)
-        # Pola C: "Nasi Goreng Spesial   2" (qty di kolom sebelum harga total)
         m_trail = re.match(r"^([A-Za-z].+?)\s+(\d{1,2})$", left_part)
 
         if m_inline:
@@ -145,7 +140,6 @@ def parse_receipt_text(raw_text: str) -> Dict[str, Any]:
             qty = max(1, int(m_trail.group(2)))
             unit_price = amount / qty
 
-        # Bersihkan karakter sampah di awal/akhir nama item
         name = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9)]+$", "", name).strip()
         if len(name) >= 2 and re.search(r"[A-Za-z]", name):
             items.append(
@@ -174,7 +168,7 @@ def format_rp(amount: float) -> str:
 def load_demo_data():
     st.session_state.store_name = "Kopi Kenangan & Bistro Jakarta"
     st.session_state.participants = ["Budi", "Siti", "Andi"]
-    st.session_state.items = [
+    st.session_state.bill_items = [
         {"id": str(uuid.uuid4()), "name": "Nasi Goreng Spesial", "qty": 1, "unit_price": 45000.0, "assigned_to": ["Budi"]},
         {"id": str(uuid.uuid4()), "name": "Ayam Bakar Madu", "qty": 1, "unit_price": 52000.0, "assigned_to": ["Siti"]},
         {"id": str(uuid.uuid4()), "name": "Spaghetti Carbonara", "qty": 1, "unit_price": 58000.0, "assigned_to": ["Andi"]},
@@ -195,8 +189,8 @@ if "store_name" not in st.session_state:
     st.session_state.store_name = "Makan Bareng"
 if "participants" not in st.session_state:
     st.session_state.participants = ["Budi", "Siti"]
-if "items" not in st.session_state:
-    st.session_state.items = []
+if "bill_items" not in st.session_state:
+    st.session_state.bill_items = []
 if "tax" not in st.session_state:
     st.session_state.tax = 0.0
 if "service" not in st.session_state:
@@ -234,7 +228,7 @@ with st.sidebar:
                     parsed = parse_receipt_text(raw_text)
 
                     st.session_state.store_name = parsed["store_name"]
-                    st.session_state.items = parsed["items"]
+                    st.session_state.bill_items = parsed["items"]
                     st.session_state.tax = parsed["tax"]
                     st.session_state.service = parsed["service"]
                     st.session_state.discount = parsed["discount"]
@@ -242,7 +236,9 @@ with st.sidebar:
                     if parsed["items"]:
                         st.success(f"Berhasil mengekstrak {len(parsed['items'])} item!")
                     else:
-                        st.warning("Teks terbaca, tetapi pola item tidak terdeteksi otomatis. Cek 'Teks Mentah OCR' atau tambah manual.")
+                        st.warning(
+                            "Teks terbaca, tetapi pola item tidak terdeteksi otomatis. Cek 'Teks Mentah OCR' atau tambah manual."
+                        )
                     st.rerun()
                 except Exception as e:
                     st.error(f"Gagal menjalankan Tesseract OCR: {e}")
@@ -277,7 +273,7 @@ with st.sidebar:
         if col_p2.button("✖", key=f"del_person_{person}", help=f"Hapus {person}"):
             st.session_state.participants.remove(person)
             st.session_state.paid_status.pop(person, None)
-            for item in st.session_state.items:
+            for item in st.session_state.bill_items:
                 if person in item["assigned_to"]:
                     item["assigned_to"].remove(person)
             st.rerun()
@@ -304,7 +300,7 @@ tab_items, tab_summary = st.tabs(["📝 Daftar Item & Pembagian", "💰 Ringkasa
 # TAB 1: DAFTAR ITEM & PEMBAGIAN
 # ------------------------------------------
 with tab_items:
-    with st.expander("➕ Tambah Item Manual", expanded=(len(st.session_state.items) == 0)):
+    with st.expander("➕ Tambah Item Manual", expanded=(len(st.session_state.bill_items) == 0)):
         with st.form("add_item_form", clear_on_submit=True):
             c1, c2, c3 = st.columns([3, 1, 2])
             i_name = c1.text_input("Nama Menu/Item", placeholder="Es Teh Manis")
@@ -313,7 +309,7 @@ with tab_items:
             i_assigned = st.multiselect("Dibagi ke siapa?", options=st.session_state.participants)
             if st.form_submit_button("Simpan Item", type="primary"):
                 if i_name.strip():
-                    st.session_state.items.append(
+                    st.session_state.bill_items.append(
                         {
                             "id": str(uuid.uuid4()),
                             "name": i_name.strip(),
@@ -326,22 +322,24 @@ with tab_items:
                 else:
                     st.warning("Nama item tidak boleh kosong.")
 
-    if not st.session_state.items:
+    if not st.session_state.bill_items:
         st.info("Belum ada item. Upload foto struk di sidebar, tambah manual, atau klik **Gunakan Struk Contoh (Demo)**.")
     else:
         col_btn1, col_btn2 = st.columns([1, 4])
         if col_btn1.button("👥 Bagi Rata Semua Item"):
-            for item in st.session_state.items:
+            for item in st.session_state.bill_items:
                 item["assigned_to"] = list(st.session_state.participants)
             st.rerun()
 
         st.markdown("---")
-        for idx, item in enumerate(st.session_state.items):
+        for idx, item in enumerate(st.session_state.bill_items):
             item_id = item["id"]
             with st.container(border=True):
                 r1, r2, r3, r4, r5 = st.columns([3, 1, 2, 3.5, 0.7])
                 item["name"] = r1.text_input("Item", value=item["name"], key=f"name_{item_id}", label_visibility="collapsed")
-                item["qty"] = r2.number_input("Qty", min_value=1, value=int(item["qty"]), step=1, key=f"qty_{item_id}", label_visibility="collapsed")
+                item["qty"] = r2.number_input(
+                    "Qty", min_value=1, value=int(item["qty"]), step=1, key=f"qty_{item_id}", label_visibility="collapsed"
+                )
                 item["unit_price"] = r3.number_input(
                     "Harga Satuan",
                     min_value=0.0,
@@ -362,7 +360,7 @@ with tab_items:
                 )
 
                 if r5.button("🗑️", key=f"del_item_{item_id}", help="Hapus item"):
-                    st.session_state.items.pop(idx)
+                    st.session_state.bill_items.pop(idx)
                     st.rerun()
 
                 line_total = item["qty"] * item["unit_price"]
@@ -387,10 +385,10 @@ with tab_items:
 # TAB 2: PERHITUNGAN & RINGKASAN WHATSAPP
 # ------------------------------------------
 with tab_summary:
-    total_items_all = sum(item["qty"] * item["unit_price"] for item in st.session_state.items)
+    total_items_all = sum(item["qty"] * item["unit_price"] for item in st.session_state.bill_items)
     grand_total_bill = total_items_all + st.session_state.tax + st.session_state.service - st.session_state.discount
 
-    unassigned_items = [item for item in st.session_state.items if not item["assigned_to"]]
+    unassigned_items = [item for item in st.session_state.bill_items if not item["assigned_to"]]
     if unassigned_items:
         st.warning(
             f"Ada **{len(unassigned_items)} item** yang belum ditugaskan ke peserta manapun "
@@ -406,7 +404,7 @@ with tab_summary:
     st.divider()
 
     person_details = {p: {"items": [], "subtotal": 0.0} for p in st.session_state.participants}
-    for item in st.session_state.items:
+    for item in st.session_state.bill_items:
         assigned = [p for p in item["assigned_to"] if p in person_details]
         if assigned:
             line_total = item["qty"] * item["unit_price"]
