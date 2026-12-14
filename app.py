@@ -1,76 +1,174 @@
-import json
+import re
 import urllib.parse
 import uuid
-from typing import List
+from typing import Any, Dict, List
 
+import pytesseract
 import streamlit as st
-from google import genai
-from google.genai import types
-from PIL import Image
-from pydantic import BaseModel, Field
+from PIL import Image, ImageEnhance, ImageOps
 
 # ==========================================
 # KONFIGURASI HALAMAN
 # ==========================================
 st.set_page_config(
-    page_title="PatunganYuk - Split Bill & OCR Struk",
+    page_title="PatunganYuk - Split Bill & OCR Lokal",
     page_icon="🧾",
     layout="wide",
 )
 
 # ==========================================
-# SKEMA OUTPUT OCR (PYDANTIC)
+# FUNGSI PREPROCESSING & PARSER OCR LOKAL
 # ==========================================
-class ReceiptItem(BaseModel):
-    name: str = Field(description="Nama menu atau barang pada struk")
-    qty: int = Field(description="Jumlah unit barang (minimal 1)")
-    unit_price: float = Field(description="Harga satuan barang dalam angka (tanpa simbol mata uang)")
+def preprocess_receipt_image(image: Image.Image) -> Image.Image:
+    """Tingkatkan kontras & ketajaman gambar struk sebelum dibaca Tesseract."""
+    img = ImageOps.exif_transpose(image)
+    img = ImageOps.grayscale(img)
+
+    # Perbesar gambar jika resolusi terlalu kecil agar angka terbaca jelas
+    min_width = 1200
+    if img.width < min_width:
+        scale = min_width / img.width
+        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
+
+    img = ImageOps.autocontrast(img, cutoff=1)
+    img = ImageEnhance.Sharpness(img).enhance(1.5)
+    return img
 
 
-class ReceiptData(BaseModel):
-    store_name: str = Field(description="Nama restoran, kafe, atau toko")
-    items: List[ReceiptItem] = Field(description="Daftar item yang dibeli")
-    tax: float = Field(description="Total pajak / PB1 / PPN dalam rupiah (0 jika tidak ada)")
-    service_charge: float = Field(description="Total service charge dalam rupiah (0 jika tidak ada)")
-    discount: float = Field(description="Total diskon/potongan dalam angka positif (0 jika tidak ada)")
+def run_tesseract_ocr(image: Image.Image) -> str:
+    """Jalankan Tesseract OCR (prioritas bahasa Indonesia + Inggris)."""
+    processed = preprocess_receipt_image(image)
+    config = "--oem 3 --psm 6"
+    try:
+        return pytesseract.image_to_string(processed, lang="ind+eng", config=config)
+    except pytesseract.TesseractError:
+        # Fallback jika paket bahasa Indonesia tidak terpasang di komputer lokal
+        return pytesseract.image_to_string(processed, lang="eng", config=config)
 
 
-# ==========================================
-# FUNGSI BANTUAN
-# ==========================================
+def clean_price(raw_str: str) -> float:
+    """Ubah string harga Rupiah (mis. '45.000', '45,000.00', 'Rp 15.000') menjadi float."""
+    s = raw_str.strip()
+    # Hapus sen di akhir seperti ,00 atau .00
+    s = re.sub(r"[.,]00$", "", s)
+    digits = re.sub(r"\D", "", s)
+    return float(digits) if digits else 0.0
+
+
+def parse_receipt_text(raw_text: str) -> Dict[str, Any]:
+    """Ekstrak nama toko, daftar menu, pajak, service, dan diskon dari teks mentah OCR."""
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+
+    store_name = "Struk Belanja"
+    items: List[Dict[str, Any]] = []
+    tax = 0.0
+    service = 0.0
+    discount = 0.0
+
+    # Pola harga di akhir baris: mendukung pemisah ribuan (45.000 / 45,000) atau minimal 4 digit (15000)
+    price_end_pattern = re.compile(
+        r"(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?|\d{4,7})\s*$",
+        re.IGNORECASE,
+    )
+
+    ignore_keywords = (
+        "subtotal", "sub total", "sub-total", "grand total", "total bayar",
+        "total belanja", "total tagihan", "total", "tunai", "cash",
+        "kembalian", "kembali", "change", "qris", "debit", "kredit",
+        "credit", "card", "transfer", "gopay", "ovo", "dana", "shopeepay",
+        "bca", "mandiri", "bni", "bri", "terima kasih", "thank you",
+    )
+
+    # Tebak nama toko dari baris pertama yang mengandung huruf
+    for line in lines[:5]:
+        if re.search(r"[A-Za-z]{3,}", line) and not any(k in line.lower() for k in ("struk", "nota", "receipt", "welcome", "jl.", "telp")):
+            store_name = re.sub(r"[^A-Za-z0-9\s&'.-]", "", line).strip()
+            break
+
+    for line in lines:
+        low = line.lower()
+        price_match = price_end_pattern.search(line)
+        if not price_match:
+            continue
+
+        amount = clean_price(price_match.group(1))
+        if amount <= 0:
+            continue
+
+        left_part = line[: price_match.start()].strip(" -.:|")
+
+        # 1. Cek Pajak (PB1 / PPN / Tax)
+        if any(k in low for k in ("pb1", "pb 1", "ppn", "tax", "pajak", "vat")):
+            tax += amount
+            continue
+
+        # 2. Cek Service Charge
+        if any(k in low for k in ("service", "servis", "svc", "biaya layanan")):
+            service += amount
+            continue
+
+        # 3. Cek Diskon / Promo
+        if any(k in low for k in ("diskon", "discount", "disc", "potongan", "promo", "voucher")):
+            discount += amount
+            continue
+
+        # 4. Abaikan baris ringkasan / pembayaran
+        if any(k in low for k in ignore_keywords):
+            continue
+
+        # 5. Ekstrak nama menu dan qty
+        qty = 1
+        unit_price = amount
+        name = left_part
+
+        # Pola A: "Es Kopi Susu 3 x 22.000" atau "Es Kopi Susu 3 @ 22.000"
+        m_inline = re.match(
+            r"^(.+?)\s+(\d{1,2})\s*[@xX*]\s*(?:rp\.?\s*)?(\d{1,3}(?:[.,]\d{3})+|\d{4,7})$",
+            left_part,
+        )
+        # Pola B: "3x Es Kopi Susu" atau "3 Es Kopi Susu" di awal baris
+        m_lead = re.match(r"^(\d{1,2})\s*[xX*]?\s+([A-Za-z].+)$", left_part)
+        # Pola C: "Nasi Goreng Spesial   2" (qty di kolom sebelum harga total)
+        m_trail = re.match(r"^([A-Za-z].+?)\s+(\d{1,2})$", left_part)
+
+        if m_inline:
+            name = m_inline.group(1).strip()
+            qty = max(1, int(m_inline.group(2)))
+            parsed_unit = clean_price(m_inline.group(3))
+            unit_price = parsed_unit if parsed_unit > 0 else (amount / qty)
+        elif m_lead:
+            qty = max(1, int(m_lead.group(1)))
+            name = m_lead.group(2).strip()
+            unit_price = amount / qty
+        elif m_trail:
+            name = m_trail.group(1).strip()
+            qty = max(1, int(m_trail.group(2)))
+            unit_price = amount / qty
+
+        # Bersihkan karakter sampah di awal/akhir nama item
+        name = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9)]+$", "", name).strip()
+        if len(name) >= 2 and re.search(r"[A-Za-z]", name):
+            items.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "name": name,
+                    "qty": qty,
+                    "unit_price": round(unit_price, 2),
+                    "assigned_to": [],
+                }
+            )
+
+    return {
+        "store_name": store_name or "Struk Belanja",
+        "items": items,
+        "tax": tax,
+        "service": service,
+        "discount": discount,
+    }
+
+
 def format_rp(amount: float) -> str:
     return f"Rp {int(round(amount)):,}".replace(",", ".")
-
-
-def get_api_key() -> str:
-    """Ambil API key dari Streamlit Secrets (untuk cloud) atau input sidebar (untuk lokal)."""
-    try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        pass
-    return st.session_state.get("manual_api_key", "")
-
-
-def scan_receipt_with_gemini(image: Image.Image, api_key: str) -> ReceiptData:
-    client = genai.Client(api_key=api_key)
-    prompt = (
-        "Ekstrak informasi dari foto struk belanja/restoran ini dengan teliti. "
-        "Pastikan `unit_price` adalah HARGA SATUAN per item (jika di struk hanya tertulis total harga untuk qty > 1, "
-        "bagi total harga tersebut dengan qty). "
-        "Semua nilai mata uang harus berupa angka murni dalam Rupiah tanpa titik/koma pemisah ribuan. "
-        "Jika pajak, service charge, atau diskon tidak tertera, isi dengan 0."
-    )
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[prompt, image],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ReceiptData,
-            temperature=0.1,
-        ),
-    )
-    return ReceiptData.model_validate_json(response.text)
 
 
 def load_demo_data():
@@ -87,6 +185,7 @@ def load_demo_data():
     st.session_state.service = 12800.0
     st.session_state.discount = 15000.0
     st.session_state.paid_status = {"Budi": True, "Siti": False, "Andi": False}
+    st.session_state.raw_ocr_text = ""
 
 
 # ==========================================
@@ -108,64 +207,53 @@ if "paid_status" not in st.session_state:
     st.session_state.paid_status = {}
 if "payment_info" not in st.session_state:
     st.session_state.payment_info = ""
+if "raw_ocr_text" not in st.session_state:
+    st.session_state.raw_ocr_text = ""
 
 
 # ==========================================
-# SIDEBAR: API KEY, SCAN STRUK & PESERTA
+# SIDEBAR: SCAN STRUK LOKAL & PESERTA
 # ==========================================
 with st.sidebar:
     st.title("🧾 PatunganYuk")
-    st.caption("Split Bill & OCR Struk Otomatis")
-
-    # API Key check
-    api_key = get_api_key()
-    if not api_key:
-        st.warning("API Key Gemini belum diatur di Secrets.")
-        st.session_state.manual_api_key = st.text_input(
-            "Masukkan Gemini API Key",
-            type="password",
-            help="Dapatkan gratis di aistudio.google.com",
-        )
-        api_key = st.session_state.manual_api_key
+    st.caption("Split Bill & OCR Lokal (100% Gratis Tanpa API)")
 
     st.divider()
 
-    # Upload Struk / Demo
-    st.subheader("1. Pindai Struk (OCR)")
+    st.subheader("1. Pindai Struk (Tesseract OCR)")
     uploaded_file = st.file_uploader("Upload foto struk (JPG/PNG)", type=["jpg", "jpeg", "png"])
 
     if uploaded_file is not None:
         img = Image.open(uploaded_file)
         st.image(img, caption="Pratinjau Struk", use_container_width=True)
-        if st.button("🔍 Scan Struk dengan AI", type="primary", use_container_width=True):
-            if not api_key:
-                st.error("Masukkan Gemini API Key terlebih dahulu.")
-            else:
-                with st.spinner("Membaca struk dengan Gemini AI..."):
-                    try:
-                        result = scan_receipt_with_gemini(img, api_key)
-                        st.session_state.store_name = result.store_name or "Struk Belanja"
-                        st.session_state.items = [
-                            {
-                                "id": str(uuid.uuid4()),
-                                "name": item.name,
-                                "qty": max(1, int(item.qty)),
-                                "unit_price": float(item.unit_price),
-                                "assigned_to": [],
-                            }
-                            for item in result.items
-                        ]
-                        st.session_state.tax = float(result.tax)
-                        st.session_state.service = float(result.service_charge)
-                        st.session_state.discount = float(result.discount)
-                        st.success(f"Berhasil memindai {len(result.items)} item!")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Gagal memindai struk: {e}")
+        if st.button("🔍 Scan Struk Sekarang", type="primary", use_container_width=True):
+            with st.spinner("Membaca teks struk dengan Tesseract OCR..."):
+                try:
+                    raw_text = run_tesseract_ocr(img)
+                    st.session_state.raw_ocr_text = raw_text
+                    parsed = parse_receipt_text(raw_text)
+
+                    st.session_state.store_name = parsed["store_name"]
+                    st.session_state.items = parsed["items"]
+                    st.session_state.tax = parsed["tax"]
+                    st.session_state.service = parsed["service"]
+                    st.session_state.discount = parsed["discount"]
+
+                    if parsed["items"]:
+                        st.success(f"Berhasil mengekstrak {len(parsed['items'])} item!")
+                    else:
+                        st.warning("Teks terbaca, tetapi pola item tidak terdeteksi otomatis. Cek 'Teks Mentah OCR' atau tambah manual.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Gagal menjalankan Tesseract OCR: {e}")
 
     if st.button("✨ Gunakan Struk Contoh (Demo)", use_container_width=True):
         load_demo_data()
         st.rerun()
+
+    if st.session_state.raw_ocr_text:
+        with st.expander("📄 Lihat Teks Mentah Hasil OCR"):
+            st.text(st.session_state.raw_ocr_text)
 
     st.divider()
 
@@ -183,7 +271,6 @@ with st.sidebar:
             else:
                 st.warning("Nama sudah ada di daftar.")
 
-    # Tampilkan dan hapus peserta
     for person in list(st.session_state.participants):
         col_p1, col_p2 = st.columns([4, 1])
         col_p1.write(f"👤 **{person}**")
@@ -217,7 +304,6 @@ tab_items, tab_summary = st.tabs(["📝 Daftar Item & Pembagian", "💰 Ringkasa
 # TAB 1: DAFTAR ITEM & PEMBAGIAN
 # ------------------------------------------
 with tab_items:
-    # Form tambah item manual
     with st.expander("➕ Tambah Item Manual", expanded=(len(st.session_state.items) == 0)):
         with st.form("add_item_form", clear_on_submit=True):
             c1, c2, c3 = st.columns([3, 1, 2])
@@ -265,7 +351,6 @@ with tab_items:
                     label_visibility="collapsed",
                 )
 
-                # Validasi default agar selalu ada dalam daftar peserta aktif
                 valid_assigned = [p for p in item["assigned_to"] if p in st.session_state.participants]
                 item["assigned_to"] = r4.multiselect(
                     "Peserta",
@@ -287,7 +372,6 @@ with tab_items:
                 else:
                     st.caption(f"Subtotal: **{format_rp(line_total)}** • ⚠️ *Belum dipilih pesertanya*")
 
-    # Pajak, Service, Diskon
     st.markdown("### Biaya Tambahan & Diskon")
     c_tax, c_srv, c_disc, c_mode = st.columns([2, 2, 2, 2.5])
     st.session_state.tax = c_tax.number_input("Pajak / PB1 / PPN (Rp)", min_value=0.0, value=float(st.session_state.tax), step=1000.0)
@@ -303,7 +387,6 @@ with tab_items:
 # TAB 2: PERHITUNGAN & RINGKASAN WHATSAPP
 # ------------------------------------------
 with tab_summary:
-    # Hitung subtotal
     total_items_all = sum(item["qty"] * item["unit_price"] for item in st.session_state.items)
     grand_total_bill = total_items_all + st.session_state.tax + st.session_state.service - st.session_state.discount
 
@@ -314,7 +397,6 @@ with tab_summary:
             f"({', '.join(i['name'] for i in unassigned_items)}). Pilih pesertanya di tab pertama agar total sesuai."
         )
 
-    # Metrik Ringkas
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Subtotal Item", format_rp(total_items_all))
     m2.metric("Pajak + Service", format_rp(st.session_state.tax + st.session_state.service))
@@ -323,7 +405,6 @@ with tab_summary:
 
     st.divider()
 
-    # Hitung bagian masing-masing peserta
     person_details = {p: {"items": [], "subtotal": 0.0} for p in st.session_state.participants}
     for item in st.session_state.items:
         assigned = [p for p in item["assigned_to"] if p in person_details]
@@ -337,7 +418,6 @@ with tab_summary:
                 person_details[p]["subtotal"] += share
 
     total_assigned_sub = sum(d["subtotal"] for d in person_details.values())
-    active_participants = [p for p, d in person_details.items() if d["subtotal"] > 0]
 
     wa_lines = [
         f"🧾 *TAGIHAN PATUNGAN — {st.session_state.store_name}*",
@@ -390,8 +470,9 @@ with tab_summary:
                             f"Pajak: {format_rp(p_tax)} | Service: {format_rp(p_srv)} | Diskon: -{format_rp(p_disc)}"
                         )
 
-            # Tambahkan ke teks WhatsApp
-            wa_lines.append(f"👤 *{person}* — *{format_rp(p_total)}* ({'LUNAS ✅' if st.session_state.paid_status[person] else 'Belum Lunas'})")
+            wa_lines.append(
+                f"👤 *{person}* — *{format_rp(p_total)}* ({'LUNAS ✅' if st.session_state.paid_status[person] else 'Belum Lunas'})"
+            )
             for item_label, item_share in data["items"]:
                 wa_lines.append(f"   - {item_label}: {format_rp(item_share)}")
             if p_tax + p_srv > 0:
